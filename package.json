@@ -1,0 +1,13 @@
+{
+  "name": "taskflow",
+  "version": "1.0.0",
+  "private": true,
+  "description": "多节点任务流转 Web 应用：账号密码 + WPS 凭证绑定登录，指派 WPS 负责人并发送 IM 通知，数据存于 WPS 多维表",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
