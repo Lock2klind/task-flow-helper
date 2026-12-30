@@ -129,6 +129,26 @@ async function lookupWpsUsers(apiKey, { email, phone }) {
   }));
 }
 
+// 按姓名搜索公司用户：/v7/users/search
+// 服务端校验比 spec 严格，必须同时带 status/search_field/search_source 三个参数，缺一个报 400 ParamFormatError
+async function searchWpsUsersByName(apiKey, keyword) {
+  const r = await wpsApi(apiKey, 'GET', '/v7/users/search', {
+    query: {
+      keyword,
+      page_size: 20,
+      status: 'active',
+      search_field: 'user_name',
+      search_source: 'company_user',
+    },
+  });
+  const items = (r.data && (r.data.items || r.data.users)) || [];
+  return items.map((u) => ({
+    wpsUserId: String(u.id),
+    name: u.user_name || u.name || String(u.id),
+    title: u.title || u.department_name || u.department || '',
+  }));
+}
+
 async function sendWpsIm(apiKey, toUserId, text) {
   try {
     if (!apiKey) return { ok: false, error: '发送人未绑定 WPS 凭证' };
@@ -416,9 +436,13 @@ function buildNotifyText(task, event, nodeName, extra, origin) {
       lines.push(`（本提醒按「${txt}」设置发送）`);
     }
     lines.push(`当前节点：${nodeName}`);
+  } else if (event === 'remind') {
+    lines.push(`【任务流转】任务发起人 ${extra || task.creator.wpsName} 提醒你：请尽快处理任务「${task.title}」`);
+    lines.push(`当前节点：${nodeName}`);
+    if (task.deadline) lines.push(`截止时间：${fmtDeadline(task.deadline)}`);
   }
   if (task.description && event === 'assigned') lines.push(`任务说明：${task.description.slice(0, 120)}`);
-  lines.push(`查看详情：${link}`);
+  lines.push(`点击链接查看任务详情：${link}`);
   return lines.join('\n');
 }
 
@@ -612,8 +636,12 @@ async function handleApi(req, res, pathname) {
     const url = new URL(req.url, 'http://localhost');
     const email = (url.searchParams.get('email') || '').trim();
     const phone = (url.searchParams.get('phone') || '').trim();
-    if (!email && !phone) throw new HttpError(400, '请输入邮箱或手机号');
-    const items = await lookupWpsUsers(apiKey, { email, phone });
+    const keyword = (url.searchParams.get('keyword') || '').trim();
+    if (!email && !phone && !keyword) throw new HttpError(400, '请输入姓名、邮箱或手机号');
+    let items;
+    if (email) items = await lookupWpsUsers(apiKey, { email, phone: '' });
+    else if (phone) items = await lookupWpsUsers(apiKey, { email: '', phone });
+    else items = await searchWpsUsersByName(apiKey, keyword);
     return sendJson(res, 200, { items });
   }
 
@@ -805,6 +833,16 @@ async function handleApi(req, res, pathname) {
         returnReason: '',
       };
     });
+    // 关注人（可选）：不参与节点，但能看到任务情况
+    let watchers = [];
+    if (Array.isArray(body.watchers)) {
+      watchers = body.watchers
+        .filter(function (w) { return w && w.wpsUserId && w.name; })
+        .map(function (w) { return { wpsUserId: w.wpsUserId, name: w.name }; })
+        .filter(function (w, i, arr) { return arr.findIndex(function (x) { return x.wpsUserId === w.wpsUserId; }) === i; });
+      if (watchers.length > 20) watchers = watchers.slice(0, 20);
+    }
+
     const now = Date.now();
     const task = {
       id: newId('T'),
@@ -816,6 +854,7 @@ async function handleApi(req, res, pathname) {
       updatedAt: now,
       currentIndex: 0,
       nodes,
+      watchers,
       deadline,
       remindBefore,
       lastDeadlineReminderAt: 0,
@@ -971,6 +1010,29 @@ async function handleApi(req, res, pathname) {
       return task;
     });
     return sendJson(res, 200, { task: result });
+  }
+
+  // 催办：发起人手动提醒当前节点处理人
+  const remindMatch = pathname.match(/^\/api\/tasks\/([^/]+)\/remind$/);
+  if (method === 'POST' && remindMatch) {
+    const taskId = decodeURIComponent(remindMatch[1]);
+    const { account, apiKey } = await requireUser(req);
+    const origin = originOf(req);
+    const result = await withTaskLock(taskId, async () => {
+      const hit = await findTaskRow(taskId);
+      const task = hit.data;
+      if (task.status !== 'running') throw new HttpError(409, '任务已结束，无需催办');
+      if (String(task.creator.wpsUserId) !== String(account.wpsUserId)) throw new HttpError(403, '只有任务发起人可以催办');
+      const cur = task.nodes[task.currentIndex];
+      if (!cur || !cur.assignee) throw new HttpError(500, '节点数据异常');
+      const now = Date.now();
+      const to = { wpsUserId: cur.assignee.wpsUserId, wpsName: cur.assignee.name };
+      const log = await notifyNext(task, 'remind', cur.name, to, apiKey, task.creator.wpsName, origin);
+      task.updatedAt = now;
+      await updateRow(TASKS_SHEET, hit.rowId, taskRowFields(task));
+      return log;
+    });
+    return sendJson(res, 200, { ok: true, log: result });
   }
 
   throw new HttpError(404, '接口不存在');
